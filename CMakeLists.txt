@@ -24,7 +24,9 @@ include_directories(
 if (WIN32)
     link_directories(${PHP_ROOT}/lib)
 endif ()
-add_library(spem SHARED main.cpp util.hpp)
+add_library(spem SHARED
+        main.cpp
+        util.hpp)
 if(WIN32)
     target_compile_definitions(spem PRIVATE ZEND_WIN32 PHP_WIN32)
     target_link_libraries(spem PRIVATE php8)
