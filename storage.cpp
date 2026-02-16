@@ -30,7 +30,7 @@ void storage_put(uint32_t object_id, const std::type_info& type, void* data) {
 }
 void storage_put(uint32_t object_id, const std::type_info& type, const void* data) {
 #if SPEM_DEBUG
-    std::cout << "Putting const " << pretty_type_name(type) << " with id " << object_id << std::endl;
+    std::cout << "Putting constant " << pretty_type_name(type) << " with id " << object_id << std::endl;
 #endif
     storage[type][object_id] = data;
 }
@@ -48,7 +48,7 @@ void* storage_get(uint32_t object_id, const std::type_info& type) {
 }
 const void* storage_get_const(uint32_t object_id, const std::type_info& type) {
 #if SPEM_DEBUG
-    std::cout << "Getting const " << pretty_type_name(type) << " with id " << object_id << std::endl;
+    std::cout << "Getting constant " << pretty_type_name(type) << " with id " << object_id << std::endl;
 #endif
     if (!storage[type].contains(object_id)) {
         return nullptr;

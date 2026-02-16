@@ -37,7 +37,7 @@ zif_handler get_function(const std::string& file, const std::string& func) {
         funcs[file][func] = (zif_handler)dlsym(lib, func.c_str());
         if (!funcs[file][func]) {
             std::cout << "Could not find C function " << func << " in file " << file << std::endl;
-            exit(1);
+            // exit(1);
         }
         return funcs[file][func];
     }
@@ -64,8 +64,10 @@ static void spem_handle(zend_function* func) {
                 std::cout << "Replacing function " << func->common.function_name->val << std::endl;
             }
 #endif
-            func->type = ZEND_INTERNAL_FUNCTION;
-            func->internal_function.handler = get_function(attr);
+            if (zif_handler handler = get_function(attr)) {
+                func->type = ZEND_INTERNAL_FUNCTION;
+                func->internal_function.handler = handler;
+            }
         }
     }
 }
@@ -126,10 +128,11 @@ static zend_op_array *spem_compile_file(zend_file_handle *file_handle, int type)
         void* _property;
         ZEND_HASH_MAP_FOREACH_PTR(&ce->properties_info, _property) {
             const auto* property = static_cast<zend_property_info *>(_property);
-            int i = 0;
-            while (property->hooks && property->hooks[i] != nullptr && i < 2 /* max hooks - constant somewhere??? */) {
-                spem_handle(property->hooks[i]);
-                i++;
+            if (property->hooks && property->hooks[0] != nullptr) {
+                spem_handle(property->hooks[0]);
+            }
+            if (property->hooks && property->hooks[1] != nullptr) {
+                spem_handle(property->hooks[1]);
             }
         } ZEND_HASH_FOREACH_END();
     } ZEND_HASH_FOREACH_END();
