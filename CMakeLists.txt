@@ -26,7 +26,9 @@ if (WIN32)
 endif ()
 add_library(spem SHARED
         main.cpp
-        util.hpp)
+        util.hpp
+        storage.cpp
+)
 if(WIN32)
     target_compile_definitions(spem PRIVATE ZEND_WIN32 PHP_WIN32)
     target_link_libraries(spem PRIVATE php8)
