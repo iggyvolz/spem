@@ -1,54 +1,50 @@
 #include "php.h"
 #include "zend_attributes.h"
-#include "zend_compile.h"
-#include <map>
 #include <string>
-#include<iostream>
+#include <regex>
 #include <set>
-#include<vector>
+static zif_handler get_function(const std::string& func);
+#ifdef HAVE_DLFCN_H
+#include <dlfcn.h>
+static zif_handler get_function(const std::string& func) {
+    return (zif_handler)dlsym(nullptr, func.c_str());
+}
+#elifdef PHP_WIN32
+#include <windows.h>
+static zif_handler get_function(const std::string& func)
+{
+    return (zif_handler)GetProcAddress(GetModuleHandleA(nullptr), func.c_str());
+}
+#else
+#error Could not find dynamic loading mechanism
+#endif
 
 #define SPEM_DEBUG 0
 
 static zend_op_array *(*orig_compile_file)(zend_file_handle *file_handle, int type);
 
-static std::map<std::string, void*> dls;
-static std::map<std::string, std::map<std::string, zif_handler>> funcs;
-
-void* load_dl(const std::string& file) {
-    if (dls.contains(file)) {
-        return dls[file];
-    }
-#if SPEM_DEBUG
-    std::cout << "Loading library " << file << std::endl;
-#endif
-    void *lib = dlopen(file.c_str(), RTLD_NOW);
-    if (!lib) {
-        std::cout << "Could not load library " << file << ": " << dlerror() << std::endl;
-        exit(1);
-    }
-    dls[file] = lib;
-    return lib;
-}
-
-zif_handler get_function(const std::string& file, const std::string& func) {
-    // TODO multiplatform
-    if (!funcs[file].contains(func)) {
-        void* lib = load_dl(file);
-        funcs[file][func] = (zif_handler)dlsym(lib, func.c_str());
-        if (!funcs[file][func]) {
-            std::cout << "Could not find C function " << func << " in file " << file << std::endl;
-            // exit(1);
+static zif_handler get_function(zend_function* func, zend_attribute *attr) {
+    std::string func_name;
+    if (attr->argc < 1 || zval_get_type(&attr->args[0].value) != IS_STRING) {
+        if (func->common.scope) {
+            func_name = std::string(func->common.scope->name->val) + "::" + std::string(func->common.function_name->val);
+        } else {
+            func_name = func->common.function_name->val;
         }
-        return funcs[file][func];
+        func_name = "spem_" + std::regex_replace(func_name, std::regex("[^a-zA-Z0-9]+"), "_");
+    } else {
+        func_name = attr->args[0].value.value.str->val;
     }
-    return funcs[file][func];
-}
-
-static zif_handler get_function(zend_attribute *attr) {
-    const char* file = attr->args[0].value.value.str->val;
-    // ReSharper disable once CppDFAArrayIndexOutOfBounds
-    const char* func = attr->args[1].value.value.str->val;
-    return get_function(file, func);
+    const zif_handler ret = get_function(func_name);
+    if (!ret)
+    {
+        if (func->common.scope) {
+            php_error_docref(nullptr, E_WARNING, "Could not find C function %s for PHP method %s::%s", func_name.c_str(), func->common.scope->name->val, func->common.function_name->val);
+        } else {
+            php_error_docref(nullptr,  E_WARNING, "Could not find C function %s for PHP function %s", func_name.c_str(), func->common.function_name->val);
+        }
+    }
+    return ret;
 }
 
 static void spem_handle(zend_function* func) {
@@ -59,33 +55,17 @@ static void spem_handle(zend_function* func) {
         if (attr) {
 #if SPEM_DEBUG
             if (func->common.scope) {
-                std::cout << "Replacing method " << func->common.scope->name->val << "::" << func->common.function_name->val << std::endl;
+                php_error_docref(nullptr, E_NOTICE, "Replacing method %s::%s", func->common.scope->name->val, func->common.function_name->val);
             } else {
-                std::cout << "Replacing function " << func->common.function_name->val << std::endl;
+                php_error_docref(nullptr, E_NOTICE, "Replacing function %s", func->common.function_name->val);
             }
 #endif
-            if (zif_handler handler = get_function(attr)) {
+            if (zif_handler handler = get_function(func, attr)) {
                 func->type = ZEND_INTERNAL_FUNCTION;
                 func->internal_function.handler = handler;
             }
         }
     }
-}
-
-static void spem_replace(const zif_handler& handler, zend_function* orig) {
-#if SPEM_DEBUG
-    std::cout << "Replacing function " << orig->common.function_name->val << std::endl;
-#endif
-    orig->type = ZEND_INTERNAL_FUNCTION;
-    orig->internal_function.handler = handler;
-}
-
-static void spem_replace(zif_handler handler, zend_class_entry* ce, zend_function* orig) {
-#if SPEM_DEBUG
-    std::cout << "Replacing method " << ce->name->val << "::" << orig->common.function_name->val << std::endl;
-#endif
-    orig->type = ZEND_INTERNAL_FUNCTION;
-    orig->internal_function.handler = handler;
 }
 
 static std::set<std::string> handled_functions;
@@ -95,32 +75,28 @@ static zend_op_array *spem_compile_file(zend_file_handle *file_handle, int type)
     zend_op_array *op_array = orig_compile_file(file_handle, type);
 
     if (!op_array) {
-#if SPEM_DEBUG
-        std::cout << "Compilation of " << file_handle->filename->val << " failed" << std::endl;
-#endif
+        php_error_docref(nullptr, E_WARNING, "Could not compile %s", file_handle->filename->val);
         return nullptr;
     }
-    zend_string *func_name;
     void *_func;
 
-    ZEND_HASH_MAP_FOREACH_STR_KEY_PTR(CG(function_table), func_name, _func) {
+    ZEND_HASH_MAP_FOREACH_PTR(CG(function_table), _func) {
         auto *func = static_cast<zend_function *>(_func);
-        if (!func_name || !func || handled_functions.contains(func_name->val) || func->type != ZEND_USER_FUNCTION) continue;
-        handled_functions.insert(func_name->val);
+        if (handled_functions.contains(func->common.function_name->val) || func->type != ZEND_USER_FUNCTION) continue;
+        handled_functions.insert(func->common.function_name->val);
         spem_handle(func);
     } ZEND_HASH_FOREACH_END();
 
-    zend_string *class_name;
     void* _class;
 
-    ZEND_HASH_MAP_FOREACH_STR_KEY_PTR(CG(class_table), class_name, _class) {
+    ZEND_HASH_MAP_FOREACH_PTR(CG(class_table), _class) {
         const auto *ce = static_cast<zend_class_entry *>(_class);
-        if (handled_classes.contains(class_name->val)) continue;
-        handled_classes.insert(class_name->val);
+        if (handled_classes.contains(ce->name->val)) continue;
+        handled_classes.insert(ce->name->val);
         void* _method;
 
 
-        ZEND_HASH_MAP_FOREACH_STR_KEY_PTR(&ce->function_table, func_name, _method) {
+        ZEND_HASH_MAP_FOREACH_PTR(&ce->function_table, _method) {
             auto* func = static_cast<zend_function *>(_method);
             spem_handle(func);
         } ZEND_HASH_FOREACH_END();
@@ -139,23 +115,24 @@ static zend_op_array *spem_compile_file(zend_file_handle *file_handle, int type)
 
     return op_array;
 }
-#if SPEM_DEBUG
+#if SPEM_DEBUG == 2
 void(* orig_execute_ex)(zend_execute_data *execute_data);
 
 void my_execute_ex(struct _zend_execute_data * arg) {
-        if (arg->func->common.function_name) {
+    if (arg->func->common.function_name) {
         if (arg->func->common.scope) {
-            std::cout << "Executing method " << ZSTR_VAL(arg->func->common.scope->name) << "::" << ZSTR_VAL(arg->func->common.function_name) << std::endl;
+            php_error_docref(nullptr, E_NOTICE, "Executing method %s::%s", arg->func->common.scope->name->val, arg->func->common.function_name->val);
         } else {
-            std::cout << "Executing function " << ZSTR_VAL(arg->func->common.function_name) << std::endl;
+            php_error_docref(nullptr, E_NOTICE, "Executing function %s", arg->func->common.function_name->val);
         }
     }
     orig_execute_ex(arg);
-    if (arg->func->common.function_name) {
+    if (arg->func->common.function_name)
+    {
         if (arg->func->common.scope) {
-            std::cout << "Executed method " << ZSTR_VAL(arg->func->common.scope->name) << "::" << ZSTR_VAL(arg->func->common.function_name) << std::endl;
+            php_error_docref(nullptr, E_NOTICE, "Executed method %s::%s", arg->func->common.scope->name->val, arg->func->common.function_name->val);
         } else {
-            std::cout << "Executed function " << ZSTR_VAL(arg->func->common.function_name) << std::endl;
+            php_error_docref(nullptr, E_NOTICE, "Executed function %s", arg->func->common.function_name->val);
         }
     }
 }
@@ -164,7 +141,7 @@ void my_execute_ex(struct _zend_execute_data * arg) {
 static zend_result minit(int type, int module_number) {
     orig_compile_file = zend_compile_file;
     zend_compile_file = spem_compile_file;
-#if SPEM_DEBUG
+#if SPEM_DEBUG == 2
     orig_execute_ex = zend_execute_ex;
     zend_execute_ex = my_execute_ex;
 #endif
@@ -175,7 +152,7 @@ static zend_result mshutdown(int type, int module_number) {
     if (zend_compile_file == spem_compile_file) {
         zend_compile_file = orig_compile_file;
     }
-#if SPEM_DEBUG
+#if SPEM_DEBUG == 2
     if (zend_execute_ex == my_execute_ex) {
         zend_execute_ex = orig_execute_ex;
     }
